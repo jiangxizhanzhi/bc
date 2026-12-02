@@ -5,6 +5,7 @@ import com.cyberpeace.common.model.user.UserInfo;
 import com.cyberpeace.common.model.user.UserInfoContext;
 import com.cyberpeace.cr.teamtrain.service.XdAutomaticDataService;
 import com.cyberpeace.cr.teamtrain.service.XdDemoDataConfigService;
+import com.cyberpeace.cr.teamtrain.service.XdDemoDataPresetService;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataConfig;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataOptions;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataRunResult;
@@ -30,6 +31,8 @@ public class XdAutomaticDataController {
     private XdAutomaticDataService xdAutomaticDataService;
     @Autowired
     private XdDemoDataConfigService configService;
+    @Autowired
+    private XdDemoDataPresetService presetService;
 
     @GetMapping("/automatic")
     @ApiOperation("补齐全部已启用配置的演示数据")
@@ -44,6 +47,7 @@ public class XdAutomaticDataController {
     @ApiOperation("造数配置列表")
     public BaseRsp<List<XdDemoDataConfig>> list() {
         requireAdmin();
+        presetService.initializePresets();
         return new BaseRsp<>(configService.list());
     }
 

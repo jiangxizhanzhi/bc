@@ -25,6 +25,7 @@ import com.cyberpeace.cr.teamtrain.dao.mapper.TeamRoomMapper;
 import com.cyberpeace.cr.teamtrain.dao.mapper.XdDemoDataMapper;
 import com.cyberpeace.cr.teamtrain.service.XdAutomaticDataService;
 import com.cyberpeace.cr.teamtrain.service.XdDemoDataConfigService;
+import com.cyberpeace.cr.teamtrain.service.XdDemoDataPresetService;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataConfig;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataRunResult;
 import com.cyberpeace.cr.teamtrain.service.context.XdDemoDataSchedule;
@@ -78,6 +79,8 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
     private RemoteUserService remoteUserService;
     @Autowired
     private TransactionTemplate transactionTemplate;
+    @Autowired
+    private XdDemoDataPresetService presetService;
 
     @Value("${TZ:Asia/Shanghai}")
     private String timeZone;
@@ -88,6 +91,7 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
     @Scheduled(cron = "0 10 0 * * ?", zone = "${TZ:Asia/Shanghai}")
     public void automatic() {
         if (XdDemoDataConfigService.generationEnabled()) {
+            presetService.initializePresets();
             generate(cutoff());
         }
     }

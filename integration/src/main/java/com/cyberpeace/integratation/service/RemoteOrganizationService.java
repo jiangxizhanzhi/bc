@@ -118,4 +118,7 @@ public interface RemoteOrganizationService {
 	 */
 	Set<String> getAllOrgIds();
 
+	/** 从完整组织树获取所有组织的 ID 与名称（包括各根组织）。 */
+	Map<String, String> getAllOrgNames();
+
 }

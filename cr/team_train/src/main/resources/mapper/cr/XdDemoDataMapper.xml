@@ -85,6 +85,18 @@
         delete from cr_demo_data_config where id = #{id} and revision = #{revision}
     </delete>
 
+    <select id="selectPendingPresets" resultType="java.lang.String">
+        select id from cr_demo_data_preset where initialized = 0 order by id
+    </select>
+
+    <select id="lockPreset" resultType="java.lang.Integer">
+        select initialized from cr_demo_data_preset where id = #{id} for update
+    </select>
+
+    <update id="completePreset">
+        update cr_demo_data_preset set initialized = 1 where id = #{id} and initialized = 0
+    </update>
+
     <!-- 同一模板的配置可能相互重叠。先锁模板，再核对整个配置窗口，避免不同日期重复造数。 -->
     <select id="lockTemplate" resultType="java.lang.String">
         select resource_id from cr_team_template where resource_id = #{templateId} for update

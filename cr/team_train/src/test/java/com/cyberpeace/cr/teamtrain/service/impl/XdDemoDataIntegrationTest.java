@@ -41,6 +41,7 @@ import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoomData;
 import com.cyberpeace.cr.teamtrain.dao.mapper.*;
 import com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord;
 import com.cyberpeace.cr.teamtrain.service.XdDemoDataConfigService;
+import com.cyberpeace.cr.teamtrain.service.XdDemoDataPresetService;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataConfig;
 import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataRunResult;
 import com.cyberpeace.cr.teamtrain.service.context.XdDemoDataSchedule;
@@ -126,6 +127,7 @@ class XdDemoDataIntegrationTest {
                 new ClassPathResource("mapper/cr/TrainRecordMapper.xml"));
         session = new SqlSessionTemplate(factory.getObject());
         service = new XdAutomaticDataServiceImpl();
+        ReflectionTestUtils.setField(service, "presetService", mock(XdDemoDataPresetService.class));
         for (Field field : XdAutomaticDataServiceImpl.class.getDeclaredFields()) {
             if (mappers.contains(field.getType())) {
                 ReflectionTestUtils.setField(service, field.getName(), session.getMapper(field.getType()));
@@ -923,6 +925,7 @@ class XdDemoDataIntegrationTest {
     void onlyAdministratorsMayConfigureOrGenerateDemoData() {
         XdAutomaticDataController controller = new XdAutomaticDataController();
         ReflectionTestUtils.setField(controller, "configService", configService);
+        ReflectionTestUtils.setField(controller, "presetService", mock(XdDemoDataPresetService.class));
         ReflectionTestUtils.setField(controller, "xdAutomaticDataService", service);
         UserInfo user = users.get("student");
         UserInfoContext.setUserContext(user);

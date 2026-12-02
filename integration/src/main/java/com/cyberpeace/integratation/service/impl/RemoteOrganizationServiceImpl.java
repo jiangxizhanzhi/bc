@@ -381,4 +381,28 @@ public class RemoteOrganizationServiceImpl implements RemoteOrganizationService 
 
 		return ids;
 	}
+
+	@Override
+	public Map<String, String> getAllOrgNames() {
+		Map<String, String> names = Maps.newHashMap();
+		JSONArray orgList = HttpClientUtil.rawGet(MP_ORG_TREE_URL, JSONArray.class);
+		if (CollectionUtils.isEmpty(orgList)) {
+			return names;
+		}
+		for (int i = 0; i < orgList.size(); i++) {
+			JSONObject root = orgList.getJSONObject(i);
+			if (root == null || root.isEmpty()) {
+				continue;
+			}
+			List<JSONObject> nodes = getChildrenIds(root);
+			nodes.add(root);
+			for (JSONObject node : nodes) {
+				String id = node.getString(JsonKeyConstant.ID);
+				if (StringUtils.isNotBlank(id)) {
+					names.put(id, node.getString(JsonKeyConstant.NAME));
+				}
+			}
+		}
+		return names;
+	}
 }

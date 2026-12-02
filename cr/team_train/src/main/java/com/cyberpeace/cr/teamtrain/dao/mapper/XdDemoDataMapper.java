@@ -39,6 +39,12 @@ public interface XdDemoDataMapper {
 
     int deleteConfig(@Param("id") String id, @Param("revision") int revision);
 
+    List<String> selectPendingPresets();
+
+    Integer lockPreset(@Param("id") String id);
+
+    int completePreset(@Param("id") String id);
+
     String lockTemplate(@Param("templateId") String templateId);
 
     List<CourseLessonUserRelation> selectCourseRelations(@Param("templateId") String templateId);

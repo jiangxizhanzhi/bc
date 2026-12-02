@@ -7,7 +7,11 @@ import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.PropertyNamingStrategy;
 import com.cyberpeace.common.entity.CrRole;
+import com.cyberpeace.common.exception.InvalidParamException;
 import com.cyberpeace.common.model.BaseTable;
 import com.cyberpeace.common.model.user.UserInfo;
 import com.cyberpeace.common.model.user.UserInfoContext;
@@ -35,6 +39,13 @@ import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoom;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamTemplate;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoomData;
 import com.cyberpeace.cr.teamtrain.dao.mapper.*;
+import com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord;
+import com.cyberpeace.cr.teamtrain.service.XdDemoDataConfigService;
+import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataConfig;
+import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataRunResult;
+import com.cyberpeace.cr.teamtrain.service.context.XdDemoDataSchedule;
+import com.cyberpeace.cr.teamtrain.controller.XdAutomaticDataController;
+import org.apache.shiro.authz.UnauthorizedException;
 import com.cyberpeace.integratation.model.scene.TopoDigest;
 import com.cyberpeace.integratation.service.RemoteTopoService;
 import com.cyberpeace.integratation.service.RemoteUserService;
@@ -55,9 +66,11 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -66,6 +79,8 @@ import static org.mockito.Mockito.*;
 
 class XdDemoDataIntegrationTest {
     private XdAutomaticDataServiceImpl service;
+    private XdDemoDataConfigService configService;
+    private XdDemoDataConfig config;
     private JdbcTemplate jdbc;
     private SqlSessionTemplate session;
     private RemoteTopoService topoService;
@@ -88,19 +103,20 @@ class XdDemoDataIntegrationTest {
         }
         jdbc.execute("create table local_scene (business_instance_id varchar(64), start_time timestamp, destroy_time timestamp, scene_status int)");
         new ResourceDatabasePopulator(new FileSystemResource("../../template/src/main/resources/static/sql/bc/V5.6.0.20261109.1__demo_data.sql"),
-                new FileSystemResource("../../template/src/main/resources/static/sql/bc/V5.6.0.20261110.1__annual_demo_data.sql")).execute(ds);
-        MybatisConfiguration config = new MybatisConfiguration();
-        config.setMapUnderscoreToCamelCase(true);
+                new FileSystemResource("../../template/src/main/resources/static/sql/bc/V5.6.0.20261110.1__annual_demo_data.sql"),
+                new FileSystemResource("../../template/src/main/resources/static/sql/bc/V5.6.0.20261202.1__demo_data_config.sql")).execute(ds);
+        MybatisConfiguration mybatisConfiguration = new MybatisConfiguration();
+        mybatisConfiguration.setMapUnderscoreToCamelCase(true);
         List<Class<?>> mappers = Arrays.asList(TeamRoomMapper.class, XdDemoDataMapper.class, CrRoleMapper.class,
                 MissionMapper.class, MissionTemplateMapper.class, CrTaskMapper.class, CrTaskSubmitMapper.class, CrTaskLogMapper.class,
                 CrScoreMapper.class, TrainRecordMapper.class, CourseLessonUserRelationMapper.class);
-        mappers.forEach(config::addMapper);
+        mappers.forEach(mybatisConfiguration::addMapper);
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
         interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.H2));
-        config.addInterceptor(interceptor);
+        mybatisConfiguration.addInterceptor(interceptor);
         MybatisSqlSessionFactoryBean factory = new MybatisSqlSessionFactoryBean();
         factory.setDataSource(ds);
-        factory.setConfiguration(config);
+        factory.setConfiguration(mybatisConfiguration);
         factory.setMapperLocations(new ClassPathResource("mapper/cr/TeamRoomMapper.xml"),
                 new ClassPathResource("mapper/cr/XdDemoDataMapper.xml"),
                 new ClassPathResource("mapper/cr/CrRoleMapper.xml"),
@@ -152,6 +168,12 @@ class XdDemoDataIntegrationTest {
         }
         ReflectionTestUtils.setField(ConfigUtil.class, "ctxPropertiesMap", constants);
         seedSource();
+        configService = new XdDemoDataConfigService();
+        ReflectionTestUtils.setField(configService, "demoDataMapper", session.getMapper(XdDemoDataMapper.class));
+        ReflectionTestUtils.setField(configService, "remoteUserService", userService);
+        ReflectionTestUtils.setField(configService, "timeZone", "Asia/Shanghai");
+        config = createConfig("秋季实验", "teacher", "2026-10", "2026-12", Arrays.asList(1, 2, 3, 4, 5));
+        clearInvocations(userService);
     }
 
     @AfterEach
@@ -171,7 +193,7 @@ class XdDemoDataIntegrationTest {
         assertNull(room.getLocalSceneId());
         assertNull(room.getReplaySceneId());
         assertEquals("", room.getCopyedTopoId());
-        assertEquals(XdAutomaticDataServiceImpl.scheduledDate(2026, "template", "student", 3), room.getStartTime().toInstant().atZone(ZoneId.of("Asia/Shanghai")).toLocalDate());
+        assertEquals(scheduledDate(config, "template", "student"), room.getStartTime().toInstant().atZone(ZoneId.of("Asia/Shanghai")).toLocalDate());
         assertEquals(7_200_000L, room.getEndTime().getTime() - room.getStartTime().getTime());
         assertEquals("topo", session.getMapper(TeamRoomMapper.class).selectById("source").getCopyedTopoId());
         assertEquals(1, jdbc.queryForObject("select count(*) from cr_task where room_id=? and resource_id <> 'task' and mission_id <> 'mission' and role_id <> 'student-role'", Integer.class, roomId));
@@ -194,7 +216,8 @@ class XdDemoDataIntegrationTest {
     }
 
     @Test
-    void allSevenCategoriesUseTheirTeacherAndSeasonAndExcludeTraining() {
+    void multipleConfigsSelectAllSevenCategoriesWithTheirTeacherAndWindowsAndExcludeTraining() {
+        createConfig("春季实验", "shen-teacher", "2026-04", "2026-06", Arrays.asList(6, 7));
         for (int type = 1; type <= 7; type++) {
             if (type != 3) seedTemplate("template" + type, type);
         }
@@ -323,6 +346,8 @@ class XdDemoDataIntegrationTest {
     void everyStudentCompletesTheUnionOfRoleTasksExactlyOnce() {
         addUser("other-student", "other");
         when(userService.getUserIdsByRoleName("学员")).thenReturn(Arrays.asList("student", "other-student", "student"));
+        config.getRules().setStudentIds(Arrays.asList("student", "other-student", "student"));
+        config = configService.update(config.getId(), config);
         seedMissionTemplate("second-mission");
         String first = roleConfig("template-mission");
         String second = roleConfig("template-mission", "second-mission");
@@ -394,7 +419,7 @@ class XdDemoDataIntegrationTest {
     }
 
     @Test
-    void datesBefore2026DoNotReadOrWriteData() {
+    void datesBeforeTheConfiguredWindowDoNotReadOrWriteBusinessData() {
         service.generate(LocalDate.of(2025, 12, 31));
         verifyNoInteractions(userService, topoService);
         assertEquals(0, count("cr_demo_data_run"));
@@ -402,7 +427,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void onlyDueDatesAreGeneratedAndCalendarDoesNotDependOnRosterOrder() {
-        LocalDate scheduled = XdAutomaticDataServiceImpl.scheduledDate(2026, "template", "student", 3);
+        LocalDate scheduled = scheduledDate(config, "template", "student");
         service.generate(scheduled.minusDays(1));
         assertEquals(0, count("cr_demo_data_room"));
         service.generate(scheduled);
@@ -413,17 +438,41 @@ class XdDemoDataIntegrationTest {
     }
 
     @Test
-    void completionIsRequiredOnceForEachYear() {
+    void oneCompletionAcrossAllMonthWindowsEvenAcrossYears() {
+        config.getRules().getMonthWindows().add(new XdDemoDataConfig.MonthWindow("2027-02", "2027-04"));
+        config = configService.update(config.getId(), config);
+        LocalDate cutoff = LocalDate.of(2027, 12, 31);
+        service.generate(cutoff);
+        service.generate(cutoff);
+        assertEquals(1, count("cr_demo_data_room"));
+        assertEquals(1, jdbc.queryForObject("select count(*) from cr_task where room_id <> 'source'", Integer.class));
+    }
+
+    @Test
+    void separateNonOverlappingConfigsCanEachHaveOneCompletion() {
+        createConfig("下一年度", "teacher", "2027-10", "2027-12", Collections.singletonList(3));
+        service.generate(LocalDate.of(2027, 12, 31));
         service.generate(LocalDate.of(2027, 12, 31));
         assertEquals(2, count("cr_demo_data_room"));
-        assertEquals(2, jdbc.queryForObject("select count(distinct year(business_date)) from cr_demo_data_room", Integer.class));
-        service.generate(LocalDate.of(2027, 12, 31));
+        assertEquals(2, jdbc.queryForObject("select count(distinct config_id) from cr_demo_data_room", Integer.class));
+    }
+
+    @Test
+    void everySelectedConcreteTemplateIsCompletedOnceNotJustEachType() {
+        seedTemplate("another-template", 3);
+        seedTemplate("unselected-template", 6);
+        service.generate(day);
+        service.generate(day);
         assertEquals(2, count("cr_demo_data_room"));
+        assertEquals(2, jdbc.queryForObject("select count(distinct r.team_template_id) from cr_team_room r"
+                + " join cr_demo_data_room d on d.room_id=r.resource_id where d.config_id=?",
+                Integer.class, config.getId()));
+        assertEquals(0, jdbc.queryForObject("select count(*) from cr_team_room where xd_type=6", Integer.class));
     }
 
     @Test
     void qualifiedHistoricalCompletionCountsEvenOnAnotherDate() {
-        moveSource(LocalDate.of(2026, 11, 1));
+        moveSource(LocalDate.of(2026, 11, 2));
         service.generate(day);
         assertEquals(0, count("cr_demo_data_room"));
         assertEquals(0, count("cr_demo_data_run"));
@@ -432,7 +481,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void partialHistoricalExperimentIsPreservedAndReplacedWithACompleteExperiment() {
-        moveSource(LocalDate.of(2026, 11, 1));
+        moveSource(LocalDate.of(2026, 11, 2));
         seedMissionTemplate("second-mission");
         jdbc.update("update cr_team_template set role_config=?", roleConfig("template-mission", "second-mission"));
         service.generate(day);
@@ -444,7 +493,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void aScoreWithoutACompletedSubmissionDoesNotCount() {
-        moveSource(LocalDate.of(2026, 11, 1));
+        moveSource(LocalDate.of(2026, 11, 2));
         jdbc.update("update cr_task_submit set evaluate_status=0 where room_id='source'");
         service.generate(day);
         assertEquals(1, count("cr_demo_data_room"));
@@ -452,7 +501,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void aCompletedTaskWithoutAFinalScoreDoesNotCount() {
-        moveSource(LocalDate.of(2026, 11, 1));
+        moveSource(LocalDate.of(2026, 11, 2));
         jdbc.update("update cr_score set final_score=null where room_id='source'");
         service.generate(day);
         assertEquals(1, count("cr_demo_data_room"));
@@ -460,7 +509,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void evaluatedFailureAlsoCountsAsCompleted() {
-        moveSource(LocalDate.of(2026, 11, 1));
+        moveSource(LocalDate.of(2026, 11, 2));
         jdbc.update("update cr_task set status=2 where room_id='source'");
         jdbc.update("update cr_task_submit set evaluate_status=2 where room_id='source'");
         service.generate(day);
@@ -468,15 +517,15 @@ class XdDemoDataIntegrationTest {
     }
 
     @Test
-    void aRecordOutsideTheSeasonDoesNotConsumeTheAnnualCompletion() {
+    void aRecordOutsideTheMonthWindowsDoesNotConsumeCompletion() {
         moveSource(LocalDate.of(2026, 7, 1));
         service.generate(day);
         assertEquals(1, count("cr_demo_data_room"));
     }
 
     @Test
-    void aRecordWithTheWrongTeacherDoesNotConsumeTheAnnualCompletion() {
-        moveSource(LocalDate.of(2026, 11, 1));
+    void aRecordWithTheWrongTeacherDoesNotConsumeCompletion() {
+        moveSource(LocalDate.of(2026, 11, 2));
         jdbc.update("update cr_role set user_ids='[\"shen-teacher\"]' where resource_id='teacher-role'");
         service.generate(day);
         assertEquals(1, count("cr_demo_data_room"));
@@ -484,7 +533,7 @@ class XdDemoDataIntegrationTest {
 
     @Test
     void concurrentExecutionsAlsoSerializeAnExistingDateMarker() throws Exception {
-        LocalDate date = XdAutomaticDataServiceImpl.scheduledDate(2026, "template", "student", 3);
+        LocalDate date = scheduledDate(config, "template", "student");
         session.getMapper(XdDemoDataMapper.class).insertRun(date);
         ExecutorService workers = Executors.newFixedThreadPool(3);
         try {
@@ -503,12 +552,31 @@ class XdDemoDataIntegrationTest {
         for (String dialect : Arrays.asList("bc", "bc_dm")) {
             jdbc.update("delete from cr_demo_data_room");
             jdbc.execute("alter table cr_demo_data_room alter column source_room_id set not null");
-            session.getMapper(XdDemoDataMapper.class).insertRoom("legacy", "source", day, "{}");
+            session.getMapper(XdDemoDataMapper.class).insertRoom("legacy", "source", day, "{}", null);
             new ResourceDatabasePopulator(new FileSystemResource("../../template/src/main/resources/static/sql/"
                     + dialect + "/V5.6.0.20261110.1__annual_demo_data.sql")).execute(jdbc.getDataSource());
-            session.getMapper(XdDemoDataMapper.class).insertRoom("new", null, day, "{}");
+            session.getMapper(XdDemoDataMapper.class).insertRoom("new", null, day, "{}", config.getId());
             assertEquals("source", jdbc.queryForObject("select source_room_id from cr_demo_data_room where room_id='legacy'", String.class));
             assertNull(jdbc.queryForObject("select source_room_id from cr_demo_data_room where room_id='new'", String.class));
+        }
+    }
+
+    @Test
+    void configMigrationPreservesLegacyRoomMarkersAndStartsWithoutConfigurations() {
+        for (String dialect : Arrays.asList("bc", "bc_dm")) {
+            JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:migration-" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
+            JdbcTemplate database = new JdbcTemplate(ds);
+            String directory = "../../template/src/main/resources/static/sql/" + dialect + "/";
+            new ResourceDatabasePopulator(
+                    new FileSystemResource(directory + "V5.6.0.20261109.1__demo_data.sql"),
+                    new FileSystemResource(directory + "V5.6.0.20261110.1__annual_demo_data.sql")).execute(ds);
+            database.update("insert into cr_demo_data_room(room_id,source_room_id,business_date,topo_digest) values (?,?,?,?)",
+                    "legacy", "source", day, "{}");
+            new ResourceDatabasePopulator(new FileSystemResource(directory + "V5.6.0.20261202.1__demo_data_config.sql")).execute(ds);
+            assertEquals(0, database.queryForObject("select count(*) from cr_demo_data_config", Integer.class));
+            assertEquals("source", database.queryForObject("select source_room_id from cr_demo_data_room where room_id='legacy'", String.class));
+            assertNull(database.queryForObject("select config_id from cr_demo_data_room where room_id='legacy'", String.class));
         }
     }
 
@@ -530,11 +598,11 @@ class XdDemoDataIntegrationTest {
     @Test
     void anExistingDateMarkerStillAllowsNewStudentsAndUpdatesTheCount() {
         service.generate(day);
-        LocalDate date = XdAutomaticDataServiceImpl.scheduledDate(2026, "template", "student", 3);
+        LocalDate date = scheduledDate(config, "template", "student");
         String newcomer = null;
         for (int i = 0; i < 1000; i++) {
             String id = "new-" + i;
-            if (XdAutomaticDataServiceImpl.scheduledDate(2026, "template", id, 3).equals(date)) {
+            if (scheduledDate(config, "template", id).equals(date)) {
                 newcomer = id;
                 break;
             }
@@ -542,6 +610,11 @@ class XdDemoDataIntegrationTest {
         assertNotNull(newcomer);
         addUser(newcomer, "new-student");
         when(userService.getUserIdsByRoleName("学员")).thenReturn(Arrays.asList(newcomer, "student"));
+        // 新学员不会隐式加入已保存的配置。
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+        config.getRules().setStudentIds(Arrays.asList(newcomer, "student"));
+        config = configService.update(config.getId(), config);
         service.generate(day);
         assertEquals(2, count("cr_demo_data_room"));
         assertEquals(2, jdbc.queryForObject("select generated_count from cr_demo_data_run where business_date=?", Integer.class, date));
@@ -561,18 +634,21 @@ class XdDemoDataIntegrationTest {
     }
 
     @Test
-    void missingOrAmbiguousTeacherAccountsSkipOnlyTheirGroup() {
+    void missingTeacherSkipsOnlyItsConfigAndSelectionUsesUserIdNotAccountName() {
+        createConfig("春季实验", "shen-teacher", "2026-04", "2026-06", Arrays.asList(6, 7));
         seedTemplate("new-network", 6);
-        users.get("teacher").setUserName("another-account");
-        users.get("teacher").setName("刘老师");
+        UserInfo teacher = users.remove("teacher");
         service.generate(day);
         assertEquals(1, count("cr_demo_data_room"));
         assertEquals(6, jdbc.queryForObject("select xd_type from cr_team_room where resource_id <> 'source'", Integer.class));
-        users.get("teacher").setUserName("liuwenyan");
-        addUser("duplicate-teacher", "liuwenyan");
+        teacher.setUserName("renamed-account");
+        users.put("teacher", teacher);
+        addUser("duplicate-teacher", "renamed-account");
         when(userService.getUserIdsByRoleName("教员")).thenReturn(Arrays.asList("teacher", "duplicate-teacher", "shen-teacher"));
         service.generate(day);
-        assertEquals(1, count("cr_demo_data_room"));
+        assertEquals(2, count("cr_demo_data_room"));
+        assertEquals("teacher", jdbc.queryForObject("select t.user_id from cr_train_record t join cr_demo_data_room d on d.room_id=t.room_id where d.config_id=?",
+                String.class, config.getId()));
     }
 
     @Test
@@ -637,6 +713,244 @@ class XdDemoDataIntegrationTest {
         assertEquals(170, jdbc.queryForObject("select score from cr_task where room_id <> 'source'", Integer.class));
         assertEquals(170, jdbc.queryForObject("select score from cr_task_submit where room_id <> 'source'", Integer.class));
         assertEquals(200, jdbc.queryForObject("select mission_score from cr_task_submit where room_id <> 'source'", Integer.class));
+    }
+
+    @Test
+    void noConfigurationMeansNoAutomaticGeneration() {
+        configService.delete(config.getId(), config.getRevision());
+        service.generate(day);
+        assertEquals(0, count("cr_demo_data_room"));
+        verifyNoInteractions(userService, topoService);
+    }
+
+    @Test
+    void configurationRoundTripsAndSwitchesWithoutRestart() {
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5), config.getRules().getWeekdays());
+        assertEquals(Arrays.asList(new XdDemoDataConfig.TimeWindow("08:00", "11:30"),
+                new XdDemoDataConfig.TimeWindow("14:40", "17:40")), config.getRules().getTimeWindows());
+        config = configService.updateEnabled(config.getId(), false, config.getRevision());
+        assertFalse(config.getEnabled());
+        service.generate(day);
+        assertEquals(0, count("cr_demo_data_room"));
+        assertThrows(InvalidParamException.class, () -> service.runConfig(config.getId()));
+
+        config.getRules().setMonthWindows(Arrays.asList(new XdDemoDataConfig.MonthWindow("2026-03", "2026-06"),
+                new XdDemoDataConfig.MonthWindow("2026-11", "2026-11")));
+        config.getRules().setWeekdays(Arrays.asList(1, 3, 6));
+        config.getRules().setTimeWindows(Arrays.asList(new XdDemoDataConfig.TimeWindow("08:00", "08:30"),
+                new XdDemoDataConfig.TimeWindow("14:40", "17:40")));
+        config = configService.update(config.getId(), config);
+        service.generate(day);
+        assertEquals(0, count("cr_demo_data_room"));
+        config = configService.updateEnabled(config.getId(), true, config.getRevision());
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+        XdDemoDataConfig saved = configService.get(config.getId());
+        assertEquals(1, saved.getGeneratedRooms());
+        assertEquals(config.getRules(), saved.getRules());
+        TeamRoom room = session.getMapper(TeamRoomMapper.class).selectById(
+                jdbc.queryForObject("select room_id from cr_demo_data_room", String.class));
+        assertTrue(new XdDemoDataSchedule(saved.getRules()).allows(room.getStartTime(), room.getEndTime(), day,
+                ZoneId.of("Asia/Shanghai")));
+        assertEquals(30 * 60_000L, room.getEndTime().getTime() - room.getStartTime().getTime());
+        CrTask task = session.getMapper(CrTaskMapper.class)
+                .selectList(new QueryWrapper<CrTask>().eq("room_id", room.getResourceId())).get(0);
+        assertTrue(task.getTaskStartTime().before(task.getLastSubmitTime()));
+        assertTrue(task.getLastSubmitTime().before(task.getUpdateTime()));
+        assertTrue(task.getUpdateTime().before(room.getEndTime()));
+
+        configService.delete(saved.getId(), saved.getRevision());
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+        assertEquals(2, count("cr_team_room"));
+        assertTrue(configService.list().isEmpty());
+    }
+
+    @Test
+    void frontendSnakeCaseConfigurationPayloadMatchesTheStoredRules() throws Exception {
+        ObjectMapper json = new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategy.SNAKE_CASE);
+        XdDemoDataConfig request = json.readValue(
+                "{\"name\":\"多窗口\",\"enabled\":false,\"rules\":{"
+                        + "\"month_windows\":[{\"start_month\":\"2026-03\",\"end_month\":\"2026-06\"},"
+                        + "{\"start_month\":\"2027-02\",\"end_month\":\"2027-02\"}],"
+                        + "\"weekdays\":[1,7],\"time_windows\":[{\"start_time\":\"08:00\",\"end_time\":\"11:30\"}],"
+                        + "\"student_ids\":[\"student\"],\"teacher_id\":\"teacher\",\"experiment_types\":[1,6]}}",
+                XdDemoDataConfig.class);
+        XdDemoDataConfig saved = configService.create(request);
+        JsonNode response = json.valueToTree(saved);
+        assertFalse(response.get("enabled").asBoolean());
+        assertEquals(1, response.get("revision").asInt());
+        assertEquals(0, response.get("generated_rooms").asInt());
+        assertEquals("2027-02", response.at("/rules/month_windows/1/end_month").asText());
+        assertEquals("student", response.at("/rules/student_ids/0").asText());
+        assertEquals("teacher", response.at("/rules/teacher_id").asText());
+        users.get("student").setOrganizationId("cohort");
+        JsonNode options = json.valueToTree(configService.options());
+        assertEquals("cohort", options.at("/students/0/organization_id").asText());
+    }
+
+    @Test
+    void staleEditsAndInvalidConfigurationsAreRejected() {
+        XdDemoDataConfig stale = configService.get(config.getId());
+        config = configService.updateEnabled(config.getId(), false, config.getRevision());
+        assertThrows(InvalidParamException.class, () -> configService.update(stale.getId(), stale));
+        assertThrows(InvalidParamException.class, () -> configService.delete(stale.getId(), stale.getRevision()));
+        assertFalse(configService.get(config.getId()).getEnabled());
+
+        config.getRules().setMonthWindows(Collections.singletonList(new XdDemoDataConfig.MonthWindow("2027-02", "2026-12")));
+        assertThrows(InvalidParamException.class, () -> configService.update(config.getId(), config));
+        config.getRules().setMonthWindows(Collections.singletonList(new XdDemoDataConfig.MonthWindow("2026-02", "2026-12")));
+        config.getRules().setStudentIds(Collections.singletonList("shen-teacher"));
+        assertThrows(InvalidParamException.class, () -> configService.update(config.getId(), config));
+        assertEquals(1, configService.list().size());
+    }
+
+    @Test
+    void disabledWhilePreparingABatchStopsBeforeWriting() {
+        when(topoService.batchGetTopoDigest(anyList())).thenAnswer(call -> {
+            configService.updateEnabled(config.getId(), false, config.getRevision());
+            TopoDigest digest = new TopoDigest();
+            return Collections.singletonMap("topo", digest);
+        });
+        service.generate(day);
+        assertEquals(0, count("cr_demo_data_room"));
+        assertFalse(configService.get(config.getId()).getEnabled());
+    }
+
+    @Test
+    void editedWhilePreparingABatchDoesNotUseStaleRules() {
+        when(topoService.batchGetTopoDigest(anyList())).thenAnswer(call -> {
+            XdDemoDataConfig changed = configService.get(config.getId());
+            changed.getRules().setWeekdays(Collections.singletonList(7));
+            configService.update(changed.getId(), changed);
+            return Collections.singletonMap("topo", new TopoDigest());
+        });
+        service.generate(day);
+        assertEquals(0, count("cr_demo_data_room"));
+        assertEquals(Collections.singletonList(7), configService.get(config.getId()).getRules().getWeekdays());
+    }
+
+    @Test
+    void concurrentOverlappingConfigsDoNotRepeatAStudentTemplateCompletion() throws Exception {
+        config.getRules().setMonthWindows(Collections.singletonList(new XdDemoDataConfig.MonthWindow("2025-01", "2025-01")));
+        config = configService.update(config.getId(), config);
+        XdDemoDataConfig other = configService.get(config.getId());
+        other.setName("重叠规则");
+        other.setRevision(1);
+        LocalDate firstDate = scheduledDate(config, "template", "student");
+        for (int i = 0; i < 100; i++) {
+            other.setId("overlap-" + i);
+            if (!scheduledDate(other, "template", "student").equals(firstDate)) {
+                break;
+            }
+        }
+        assertNotEquals(firstDate, scheduledDate(other, "template", "student"));
+        session.getMapper(XdDemoDataMapper.class).insertConfig(XdDemoDataConfigRecord.fromConfig(other));
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> first = workers.submit(() -> service.runConfig(config.getId()));
+            Future<?> second = workers.submit(() -> service.runConfig(other.getId()));
+            first.get(15, TimeUnit.SECONDS);
+            second.get(15, TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
+        assertEquals(1, count("cr_demo_data_room"));
+        assertEquals(1, jdbc.queryForObject("select count(*) from cr_task where room_id <> 'source'", Integer.class));
+    }
+
+    @Test
+    void disablingBetweenCommittedBatchesStopsRemainingBatches() {
+        seedTemplate("second-template", 2);
+        TransactionTemplate original = (TransactionTemplate) ReflectionTestUtils.getField(service, "transactionTemplate");
+        TransactionTemplate transactions = spy(original);
+        AtomicBoolean first = new AtomicBoolean(true);
+        doAnswer(call -> {
+            Object generated = call.callRealMethod();
+            if (Integer.valueOf(1).equals(generated) && first.getAndSet(false)) {
+                configService.updateEnabled(config.getId(), false, config.getRevision());
+            }
+            return generated;
+        }).when(transactions).execute(any());
+        ReflectionTestUtils.setField(service, "transactionTemplate", transactions);
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+        assertFalse(configService.get(config.getId()).getEnabled());
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+    }
+
+    @Test
+    void historicalCompletionInGapDoesNotCount() {
+        config.getRules().setMonthWindows(Arrays.asList(new XdDemoDataConfig.MonthWindow("2026-10", "2026-10"),
+                new XdDemoDataConfig.MonthWindow("2026-12", "2026-12")));
+        config = configService.update(config.getId(), config);
+        moveSource(LocalDate.of(2026, 11, 2));
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+    }
+
+    @Test
+    void historicalCompletionOutsideDailyWindowDoesNotCount() {
+        moveSource(LocalDate.of(2026, 11, 2), LocalTime.of(12, 0));
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+    }
+
+    @Test
+    void historicalCompletionOnUnselectedWeekdayDoesNotCount() {
+        moveSource(LocalDate.of(2026, 11, 1));
+        service.generate(day);
+        assertEquals(1, count("cr_demo_data_room"));
+    }
+
+    @Test
+    void manualExecutionUsesOnlyRequestedEnabledConfigAndTheGlobalSwitch() {
+        XdDemoDataConfig unrelated = createConfig("另一个配置", "shen-teacher", "2026-04", "2026-06", Collections.singletonList(6));
+        seedTemplate("new-network", 6);
+        config.getRules().setMonthWindows(Collections.singletonList(new XdDemoDataConfig.MonthWindow("2025-01", "2025-01")));
+        config = configService.update(config.getId(), config);
+        XdDemoDataRunResult result = service.runConfig(config.getId());
+        assertEquals(1, result.getGeneratedRooms());
+        assertEquals(0, configService.get(unrelated.getId()).getGeneratedRooms());
+        assertEquals(0, service.runConfig(config.getId()).getGeneratedRooms());
+        ReflectionTestUtils.setField(ConfigUtil.class, "ctxPropertiesMap", Collections.singletonMap("ojj.demoDataEnabled", "false"));
+        assertThrows(InvalidParamException.class, () -> service.runConfig(config.getId()));
+    }
+
+    @Test
+    void onlyAdministratorsMayConfigureOrGenerateDemoData() {
+        XdAutomaticDataController controller = new XdAutomaticDataController();
+        ReflectionTestUtils.setField(controller, "configService", configService);
+        ReflectionTestUtils.setField(controller, "xdAutomaticDataService", service);
+        UserInfo user = users.get("student");
+        UserInfoContext.setUserContext(user);
+        assertThrows(UnauthorizedException.class, controller::list);
+        assertThrows(UnauthorizedException.class, controller::options);
+        assertThrows(UnauthorizedException.class, () -> controller.create(config));
+        assertThrows(UnauthorizedException.class, () -> controller.run(config.getId()));
+        assertThrows(UnauthorizedException.class, controller::automatic);
+        user.setAdmin(true);
+        assertEquals(1, controller.list().getData().size());
+        assertEquals(1, controller.options().getData().getStudents().size());
+        assertEquals(2, controller.options().getData().getTeachers().size());
+        assertEquals(0, count("cr_demo_data_room"));
+    }
+
+    private XdDemoDataConfig createConfig(String name, String teacher, String startMonth, String endMonth, List<Integer> types) {
+        XdDemoDataConfig value = new XdDemoDataConfig();
+        value.setName(name);
+        value.getRules().setMonthWindows(new ArrayList<>(Collections.singletonList(new XdDemoDataConfig.MonthWindow(startMonth, endMonth))));
+        value.getRules().setTeacherId(teacher);
+        value.getRules().setStudentIds(Collections.singletonList("student"));
+        value.getRules().setExperimentTypes(types);
+        return configService.create(value);
+    }
+
+    private LocalDate scheduledDate(XdDemoDataConfig value, String templateId, String userId) {
+        return XdDemoDataSchedule.scheduledDate(new XdDemoDataSchedule(value.getRules()).eligibleDates(),
+                value.getId(), templateId, userId);
     }
 
     private void createTable(Class<?> type) {
@@ -745,7 +1059,11 @@ class XdDemoDataIntegrationTest {
     }
 
     private void moveSource(LocalDate date) {
-        Date start = Date.from(date.atTime(9, 0).atZone(ZoneId.of("Asia/Shanghai")).toInstant());
+        moveSource(date, LocalTime.of(9, 0));
+    }
+
+    private void moveSource(LocalDate date, LocalTime time) {
+        Date start = Date.from(date.atTime(time).atZone(ZoneId.of("Asia/Shanghai")).toInstant());
         Date end = new Date(start.getTime() + 7_200_000L);
         jdbc.update("update cr_team_room set start_time=?,end_time=? where resource_id='source'", start, end);
         jdbc.update("update cr_train_record set start_time=?,end_time=? where room_id='source'", start, end);

@@ -11,8 +11,10 @@
         order by template.resource_id
     </select>
 
-    <select id="selectCompletedTasks" resultType="com.cyberpeace.cr.crbase.dao.entity.CrTask">
-        select distinct task.room_id, task.user_id, mission.mission_template_id
+    <select id="selectCompletedTasks" resultType="com.cyberpeace.cr.teamtrain.dao.entity.XdDemoCompletedTask">
+        select distinct task.room_id, task.user_id, mission.mission_template_id,
+               room.start_time as room_start_time, room.end_time as room_end_time,
+               record.start_time as record_start_time, record.end_time as record_end_time
         from cr_team_room room
         join cr_train_record record on record.room_id = room.resource_id
         join cr_task task on task.room_id = room.resource_id
@@ -21,6 +23,7 @@
         join cr_score score on score.room_id = room.resource_id and score.user_id = task.user_id
         where room.team_template_id = #{templateId} and room.xd_type = #{type} and room.training_status = 2
           and room.start_time &gt;= #{start} and room.end_time &lt; #{end}
+          and room.end_time &gt; room.start_time
           and record.business_type = 3 and record.user_id = #{teacherId}
           and record.start_time &gt;= #{start} and record.end_time &lt; #{end}
           and record.end_time &gt; record.start_time
@@ -33,6 +36,58 @@
           and exists (select 1 from cr_role teacher
                       where teacher.room_id = room.resource_id and teacher.business_type = 3 and teacher.role_group = 1
                         and instr(teacher.user_ids, concat(concat('"', #{teacherId}), '"')) &gt; 0)
+    </select>
+
+    <sql id="configColumns">
+        c.id, c.name, c.enabled, c.revision, c.rule_json,
+        (select count(*) from cr_demo_data_room where config_id = c.id) as generated_rooms
+    </sql>
+
+    <select id="selectConfigs" resultType="com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord">
+        select <include refid="configColumns"/>
+        from cr_demo_data_config c order by c.create_time, c.id
+    </select>
+
+    <select id="selectEnabledConfigs" resultType="com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord">
+        select id, name, enabled, revision, rule_json
+        from cr_demo_data_config where enabled = 1 order by create_time, id
+    </select>
+
+    <select id="selectConfig" resultType="com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord">
+        select <include refid="configColumns"/>
+        from cr_demo_data_config c where c.id = #{id}
+    </select>
+
+    <select id="lockConfig" resultType="com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord">
+        select id, enabled, revision
+        from cr_demo_data_config where id = #{id} for update
+    </select>
+
+    <insert id="insertConfig">
+        insert into cr_demo_data_config (id, name, enabled, revision, rule_json, create_time, update_time)
+        values (#{id}, #{name}, #{enabled}, #{revision}, #{ruleJson}, current_timestamp, current_timestamp)
+    </insert>
+
+    <update id="updateConfig">
+        update cr_demo_data_config
+        set name = #{name}, enabled = #{enabled}, rule_json = #{ruleJson},
+            revision = revision + 1, update_time = current_timestamp
+        where id = #{id} and revision = #{revision}
+    </update>
+
+    <update id="updateConfigEnabled">
+        update cr_demo_data_config
+        set enabled = #{enabled}, revision = revision + 1, update_time = current_timestamp
+        where id = #{id} and revision = #{revision}
+    </update>
+
+    <delete id="deleteConfig">
+        delete from cr_demo_data_config where id = #{id} and revision = #{revision}
+    </delete>
+
+    <!-- 同一模板的配置可能相互重叠。先锁模板，再核对整个配置窗口，避免不同日期重复造数。 -->
+    <select id="lockTemplate" resultType="java.lang.String">
+        select resource_id from cr_team_template where resource_id = #{templateId} for update
     </select>
 
     <select id="selectCourseRelations" resultType="com.cyberpeace.cr.teamtrain.dao.entity.CourseLessonUserRelation">
@@ -72,7 +127,7 @@
     </update>
 
     <insert id="insertRoom">
-        insert into cr_demo_data_room (room_id, source_room_id, business_date, topo_digest)
-        values (#{roomId}, #{sourceRoomId,jdbcType=VARCHAR}, #{businessDate}, #{topoDigest})
+        insert into cr_demo_data_room (room_id, source_room_id, business_date, topo_digest, config_id)
+        values (#{roomId}, #{sourceRoomId,jdbcType=VARCHAR}, #{businessDate}, #{topoDigest}, #{configId,jdbcType=VARCHAR})
     </insert>
 </mapper>

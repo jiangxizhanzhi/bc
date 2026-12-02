@@ -7,7 +7,8 @@ import com.cyberpeace.common.entity.CrRole;
 import com.cyberpeace.common.model.BaseTable;
 import com.cyberpeace.common.model.user.UserInfo;
 import com.cyberpeace.common.util.BeanUtils;
-import com.cyberpeace.common.util.ConfigUtil;
+import com.cyberpeace.common.exception.InvalidParamException;
+import com.cyberpeace.common.exception.ResourceNotFoundException;
 import com.cyberpeace.common.util.IDGeneratorUtil;
 import com.cyberpeace.common.util.JsonUtil;
 import com.cyberpeace.cr.crbase.dao.entity.*;
@@ -17,10 +18,16 @@ import com.cyberpeace.cr.crbase.service.context.MissionSchemeObject;
 import com.cyberpeace.cr.teamtrain.dao.entity.CourseLessonUserRelation;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoom;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamTemplateData;
+import com.cyberpeace.cr.teamtrain.dao.entity.XdDemoCompletedTask;
+import com.cyberpeace.cr.teamtrain.dao.entity.XdDemoDataConfigRecord;
 import com.cyberpeace.cr.teamtrain.dao.mapper.CourseLessonUserRelationMapper;
 import com.cyberpeace.cr.teamtrain.dao.mapper.TeamRoomMapper;
 import com.cyberpeace.cr.teamtrain.dao.mapper.XdDemoDataMapper;
 import com.cyberpeace.cr.teamtrain.service.XdAutomaticDataService;
+import com.cyberpeace.cr.teamtrain.service.XdDemoDataConfigService;
+import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataConfig;
+import com.cyberpeace.cr.teamtrain.service.bo.XdDemoDataRunResult;
+import com.cyberpeace.cr.teamtrain.service.context.XdDemoDataSchedule;
 import com.cyberpeace.cr.teamtrain.service.context.RoleListContext;
 import com.cyberpeace.integratation.model.scene.TopoDigest;
 import com.cyberpeace.integratation.service.RemoteTopoService;
@@ -35,11 +42,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
-/** 按年度、实验模板和学员补齐演示记录，不创建运行场景。 */
+/** 按已启用的配置、实验模板和学员补齐演示记录，不创建运行场景。 */
 @Service
 @Slf4j
 public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
@@ -81,41 +87,101 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
     @Override
     @Scheduled(cron = "0 10 0 * * ?", zone = "${TZ:Asia/Shanghai}")
     public void automatic() {
-        String enabled = ConfigUtil.getContextProperty("ojj.demoDataEnabled");
-        if (enabled != null && !Boolean.parseBoolean(enabled)) {
-            return;
+        if (XdDemoDataConfigService.generationEnabled()) {
+            generate(cutoff());
         }
-        generate(LocalDate.now(ZoneId.of(timeZone)).minusDays(1));
+    }
+
+    @Override
+    public XdDemoDataRunResult runConfig(String id) {
+        if (!XdDemoDataConfigService.generationEnabled()) {
+            throw new InvalidParamException("全局造数开关已关闭");
+        }
+        XdDemoDataConfigRecord record = demoDataMapper.selectConfig(id);
+        if (record == null) {
+            throw new ResourceNotFoundException(id);
+        }
+        if (!Boolean.TRUE.equals(record.getEnabled())) {
+            throw new InvalidParamException("请先启用该造数配置");
+        }
+        return generateConfig(record.toConfig(), cutoff());
+    }
+
+    private LocalDate cutoff() {
+        return LocalDate.now(ZoneId.of(timeZone)).minusDays(1);
     }
 
     void generate(LocalDate cutoff) {
-        if (cutoff.getYear() < 2026) {
-            return;
-        }
-        List<String> teacherIds = remoteUserService.getUserIdsByRoleName("教员");
-        List<String> studentIds = remoteUserService.getUserIdsByRoleName("学员");
-        Set<String> allIds = new HashSet<>(teacherIds);
-        allIds.addAll(studentIds);
-        Map<String, UserInfo> users = remoteUserService.getIdUserInfoMap(new ArrayList<>(allIds));
-        List<String> students = studentIds.stream().distinct().filter(users::containsKey).collect(Collectors.toList());
-        if (students.isEmpty()) {
-            log.info("No active students for demo data");
-            return;
-        }
-        Map<String, String> teachers = new HashMap<>();
-        for (String name : Arrays.asList("shenjuan", "liuwenyan")) {
-            List<String> matches = teacherIds.stream().distinct().filter(users::containsKey)
-                    .filter(id -> name.equals(users.get(id).getUserName())).collect(Collectors.toList());
-            if (matches.size() == 1) {
-                teachers.put(name, matches.get(0));
-            } else {
-                log.warn("Demo teacher must match exactly once, account=[{}], count=[{}]", name, matches.size());
+        RuntimeException failure = null;
+        // 每次执行从数据库读取启用状态及规则，不依赖进程缓存。
+        for (XdDemoDataConfigRecord record : demoDataMapper.selectEnabledConfigs()) {
+            try {
+                XdDemoDataRunResult result = generateConfig(record.toConfig(), cutoff);
+                log.info("Demo backfill completed, configId=[{}], cutoff=[{}], generatedRooms=[{}], stopped=[{}]",
+                        record.getId(), cutoff, result.getGeneratedRooms(), result.isStopped());
+            } catch (RuntimeException e) {
+                // 一个配置失败不影响其他配置；已提交的日期批次不回滚。
+                log.error("Demo backfill failed, configId=[{}]", record.getId(), e);
+                if (failure == null) {
+                    failure = e;
+                }
             }
         }
-        int generated = 0;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private XdDemoDataRunResult generateConfig(XdDemoDataConfig config, LocalDate cutoff) {
+        XdDemoDataRunResult result = new XdDemoDataRunResult();
+        XdDemoDataConfig.Rules rules = config.getRules();
+        XdDemoDataSchedule schedule = new XdDemoDataSchedule(rules);
+        List<LocalDate> eligibleDates = schedule.eligibleDates();
+        if (schedule.lastDueDate(cutoff) == null) {
+            return result;
+        }
+
+        String teacher = rules.getTeacherId();
+        Set<String> teacherIds = new HashSet<>(remoteUserService.getUserIdsByRoleName("教员"));
+        if (!teacherIds.contains(teacher)) {
+            log.warn("Demo teacher is no longer eligible, configId=[{}], userId=[{}]", config.getId(), teacher);
+            result.setMessage("所选教员已不可用，请修改配置");
+            return result;
+        }
+        Set<String> studentIds = new HashSet<>(remoteUserService.getUserIdsByRoleName("学员"));
+        List<String> selected = rules.getStudentIds().stream().distinct()
+                .filter(studentIds::contains).collect(Collectors.toList());
+        Set<String> allIds = new HashSet<>(selected);
+        allIds.add(teacher);
+        Map<String, UserInfo> users = remoteUserService.getIdUserInfoMap(new ArrayList<>(allIds));
+        if (users.get(teacher) == null) {
+            log.warn("Demo teacher not found, configId=[{}], userId=[{}]", config.getId(), teacher);
+            result.setMessage("所选教员已不存在，请修改配置");
+            return result;
+        }
+        List<String> students = selected.stream().filter(id -> users.get(id) != null).collect(Collectors.toList());
+        if (students.isEmpty()) {
+            log.info("No eligible selected students for demo data, configId=[{}]", config.getId());
+            result.setMessage("没有可用的已选学员，请修改配置");
+            return result;
+        }
+        if (students.size() < rules.getStudentIds().size()) {
+            result.setMessage("部分已选学员不可用，已跳过");
+        }
+
         for (TeamTemplateData template : demoDataMapper.selectTemplates()) {
-            String teacher = teachers.get(template.getXdTemplateType() >= 6 ? "shenjuan" : "liuwenyan");
-            if (teacher == null) {
+            if (!rules.getExperimentTypes().contains(template.getXdTemplateType())) {
+                continue;
+            }
+            Map<LocalDate, List<String>> batches = new TreeMap<>();
+            for (String student : students) {
+                LocalDate date = XdDemoDataSchedule.scheduledDate(eligibleDates, config.getId(),
+                        template.getResourceId(), student);
+                if (!date.isAfter(cutoff)) {
+                    batches.computeIfAbsent(date, key -> new ArrayList<>()).add(student);
+                }
+            }
+            if (batches.isEmpty()) {
                 continue;
             }
             List<MissionStageScheme> stages = templateStages(template.getRoleConfig());
@@ -136,42 +202,41 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
                 log.warn("Demo template has no topology digest, templateId=[{}]", template.getResourceId());
                 continue;
             }
-            for (int year = 2026; year <= cutoff.getYear(); year++) {
-                Map<LocalDate, List<String>> batches = new TreeMap<>();
-                for (String student : students) {
-                    LocalDate date = scheduledDate(year, template.getResourceId(), student, template.getXdTemplateType());
-                    if (!date.isAfter(cutoff)) {
-                        batches.computeIfAbsent(date, key -> new ArrayList<>()).add(student);
-                    }
+            for (Map.Entry<LocalDate, List<String>> batch : batches.entrySet()) {
+                int generated = generateBatch(config, schedule, template, stages, missions, digest,
+                        batch.getKey(), batch.getValue(), cutoff);
+                if (generated < 0) {
+                    result.setStopped(true);
+                    result.setMessage("配置已修改、停用或删除，剩余批次已停止");
+                    return result;
                 }
-                for (Map.Entry<LocalDate, List<String>> batch : batches.entrySet()) {
-                    generated += generateBatch(template, stages, missions, digest, teacher,
-                            batch.getKey(), batch.getValue(), cutoff);
+                if (generated > 0) {
+                    result.addRoom();
                 }
             }
         }
-        log.info("Demo backfill completed, cutoff=[{}], generatedRooms=[{}]", cutoff, generated);
-    }
-
-    static LocalDate scheduledDate(int year, String templateId, String userId, int type) {
-        LocalDate start = LocalDate.of(year, type >= 6 ? 4 : 10, 1);
-        int days = (int) ChronoUnit.DAYS.between(start, start.plusMonths(3));
-        return start.plusDays(Math.floorMod(Objects.hash(year, templateId, userId), days));
+        return result;
     }
 
     private List<MissionStageScheme> templateStages(String roleConfig) {
         List<RoleListContext<AddTemplateMission>> roles = JSON.parseObject(roleConfig,
                 new TypeReference<List<RoleListContext<AddTemplateMission>>>() {});
         List<MissionStageScheme> stages = new ArrayList<>();
+        if (roles == null) {
+            return stages;
+        }
         Set<String> seen = new HashSet<>();
         for (RoleListContext<AddTemplateMission> role : roles) {
-            if (role.getRoleGroup() != null && role.getRoleGroup() != 2) {
+            if (role == null || (role.getRoleGroup() != null && role.getRoleGroup() != 2)) {
                 continue;
             }
             if (role.getMissionsScheme() == null || role.getMissionsScheme().getSchemeData() == null) {
                 continue;
             }
             for (MissionSchemeObject<AddTemplateMission> stage : role.getMissionsScheme().getSchemeData()) {
+                if (stage == null || stage.getMissions() == null) {
+                    continue;
+                }
                 List<String> ids = stage.getMissions().stream().map(AddTemplateMission::getResourceId)
                         .filter(seen::add).collect(Collectors.toList());
                 if (!ids.isEmpty()) {
@@ -186,27 +251,34 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
         return stages;
     }
 
-    private int generateBatch(TeamTemplateData template, List<MissionStageScheme> stages,
-                              List<MissionTemplate> missions, TopoDigest digest, String teacher,
+    /** 单一模板、排期日为一个事务；每批都重新检查配置版本与整个配置窗口内的完成记录。 */
+    private int generateBatch(XdDemoDataConfig config, XdDemoDataSchedule schedule, TeamTemplateData template,
+                              List<MissionStageScheme> stages, List<MissionTemplate> missions, TopoDigest digest,
                               LocalDate date, List<String> students, LocalDate cutoff) {
         return transactionTemplate.execute(status -> {
-            try {
-                demoDataMapper.insertRun(date);
-            } catch (DuplicateKeyException e) {
-                // 达梦并发首次创建日期行时，唯一键冲突后仍需加锁检查缺口。
+            // 不同配置也可能覆盖同一模板。模板行锁使重叠配置在查询完成记录前串行。
+            if (demoDataMapper.lockTemplate(template.getResourceId()) == null) {
+                return 0;
             }
-            demoDataMapper.lockRun(date);
-            LocalDate windowStart = LocalDate.of(date.getYear(), template.getXdTemplateType() >= 6 ? 4 : 10, 1);
-            LocalDate windowEnd = windowStart.plusMonths(3);
-            if (windowEnd.isAfter(cutoff.plusDays(1))) {
-                windowEnd = cutoff.plusDays(1);
+            XdDemoDataConfigRecord current = demoDataMapper.lockConfig(config.getId());
+            if (current == null || !Boolean.TRUE.equals(current.getEnabled())
+                    || !Objects.equals(current.getRevision(), config.getRevision())) {
+                return -1;
             }
-            List<CrTask> completedTasks = demoDataMapper.selectCompletedTasks(template.getResourceId(),
-                    template.getXdTemplateType(), teacher, atStartOfDay(windowStart), atStartOfDay(windowEnd));
+
+            ZoneId zone = ZoneId.of(timeZone);
+            String teacher = config.getRules().getTeacherId();
+            List<XdDemoCompletedTask> completedTasks = demoDataMapper.selectCompletedTasks(template.getResourceId(),
+                    template.getXdTemplateType(), teacher, atStartOfDay(schedule.firstDate()),
+                    atStartOfDay(schedule.lastDueDate(cutoff).plusDays(1)));
             Map<String, Map<String, Set<String>>> completed = new HashMap<>();
-            for (CrTask task : completedTasks) {
-                completed.computeIfAbsent(task.getRoomId(), key -> new HashMap<>())
-                        .computeIfAbsent(task.getUserId(), key -> new HashSet<>()).add(task.getMissionTemplateId());
+            for (XdDemoCompletedTask task : completedTasks) {
+                // SQL 先按粗略日期范围筛选，Java 再按多个年月窗口、星期和时段精确核对。
+                if (schedule.allows(task.getRoomStartTime(), task.getRoomEndTime(), cutoff, zone)
+                        && schedule.allows(task.getRecordStartTime(), task.getRecordEndTime(), cutoff, zone)) {
+                    completed.computeIfAbsent(task.getRoomId(), key -> new HashMap<>())
+                            .computeIfAbsent(task.getUserId(), key -> new HashSet<>()).add(task.getMissionTemplateId());
+                }
             }
             Set<String> missionIds = missions.stream().map(MissionTemplate::getResourceId).collect(Collectors.toSet());
             Set<String> finished = new HashSet<>();
@@ -217,10 +289,17 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
             }));
             List<String> missing = students.stream().filter(user -> !finished.contains(user)).collect(Collectors.toList());
             if (missing.isEmpty()) {
-                status.setRollbackOnly();
                 return 0;
             }
-            createRoom(template, stages, missions, digest, teacher, date, missing);
+
+            try {
+                demoDataMapper.insertRun(date);
+            } catch (DuplicateKeyException e) {
+                // 达梦并发首次创建日期行时，唯一键冲突后仍需加锁。
+            }
+            demoDataMapper.lockRun(date);
+            XdDemoDataSchedule.SessionTime time = schedule.sessionTime(date, random, zone);
+            createRoom(template, stages, missions, digest, teacher, date, missing, time, config.getId());
             demoDataMapper.completeRun(date);
             return 1;
         });
@@ -232,10 +311,12 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
 
     private void createRoom(TeamTemplateData template, List<MissionStageScheme> stages,
                             List<MissionTemplate> missions, TopoDigest digest, String teacher,
-                            LocalDate date, List<String> students) {
-        Date start = Date.from(date.atTime(9, 0).plusMinutes(random.nextInt(421))
-                .atZone(ZoneId.of(timeZone)).toInstant());
-        Date end = new Date(start.getTime() + 7_200_000L);
+                            LocalDate date, List<String> students,
+                            XdDemoDataSchedule.SessionTime time, String configId) {
+        Date start = time.getStart();
+        Date end = time.getEnd();
+        long duration = end.getTime() - start.getTime();
+        long boundaryOffset = Math.min(60_000L, duration / 4);
         String roomId = IDGeneratorUtil.getID();
         TeamRoom room = BeanUtils.copy(template, TeamRoom.class);
         room.setResourceId(roomId);
@@ -254,7 +335,7 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
         room.setEnableRecording(false);
         stamp(room, start, end);
         teamRoomMapper.insert(room);
-        demoDataMapper.insertRoom(roomId, null, date, JsonUtil.toJsonString(digest));
+        demoDataMapper.insertRoom(roomId, null, date, JsonUtil.toJsonString(digest), configId);
 
         Map<String, Mission> copies = new LinkedHashMap<>();
         for (MissionTemplate item : missions) {
@@ -296,9 +377,9 @@ public class XdAutomaticDataServiceImpl implements XdAutomaticDataService {
                 trainingScore += task.getScore();
                 task.setUserAnswer(mission.getType() <= 2 ? mission.getAnswer() : mission.getWriteUp());
                 task.setReleaseTime(start);
-                task.setTaskStartTime(new Date(start.getTime() + 60_000L));
-                task.setLastSubmitTime(new Date(start.getTime() + 3_600_000L));
-                Date evaluated = new Date(end.getTime() - 60_000L);
+                task.setTaskStartTime(new Date(start.getTime() + boundaryOffset));
+                task.setLastSubmitTime(new Date(start.getTime() + duration / 2));
+                Date evaluated = new Date(end.getTime() - boundaryOffset);
                 stamp(task, start, evaluated);
                 crTaskMapper.insert(task);
                 CrTaskSubmit submit = new CrTaskSubmit();

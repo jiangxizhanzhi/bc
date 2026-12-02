@@ -303,11 +303,15 @@ public class TeamSceneServiceImpl implements TeamSceneService {
 						localScene.setMpSceneId(sceneId);
 						localScene.setSceneStatus(SceneStatusEnum.START.getCode());
 						localScene.setStartTime(new Date());
-						room.setLocalSceneId(localScene.getResourceId());
-
-						// 执行表更新
-						localSceneService.save(localScene);
-						teamRoomService.updateById(room);
+						// 场景启动可能与开始/结束训练并发，只写场景关联字段，
+						// 不将调用 MP 前读取的房间状态覆盖回数据库。
+						if (!localSceneService.save(localScene) || !teamRoomService.update(
+								new LambdaUpdateWrapper<TeamRoom>()
+										.eq(TeamRoom::getResourceId, roomId)
+										.set(TeamRoom::getLocalSceneId, localScene.getResourceId())
+										.set(TeamRoom::getUpdateTime, new Date()))) {
+							throw new BusinessException(CrBusinessErrorCode.SAVE_LOCAL_DATA_FAILURE);
+						}
 					}
 				});
 				// 5.1 本地保存数据错误，删除已启动的远程场景
@@ -496,21 +500,14 @@ public class TeamSceneServiceImpl implements TeamSceneService {
 			}, 60L, TimeUnit.SECONDS);
 
 
-			if (!(teamRoom.isEnded() && localScene.getCreateTime()
-					.after(trainRecordService.getActualEndTime(roomId)))) {
-				teamRoom.setReplaySceneId(localScene.getMpSceneId());
-
-				//该训练过程中的场景+1
-				List<String> sceneIds = teamRoom.getSceneIds();
-				sceneIds.add(localScene.getMpSceneId());
-				teamRoom.setSceneIds(sceneIds);
-			}
 			transactionTemplate.execute(new TransactionCallbackWithoutResult() {
 
 				@Override
 				protected void doInTransactionWithoutResult(TransactionStatus transactionStatus) {
 					// 清除localScene
 					clearLocal(teamRoom);
+					// 仅保存复盘字段，不回写关闭场景前的训练状态。
+					recordStoppedScene(roomId, localScene);
 					// 恢复创建房间时的角色资产配置
 					crRoleService.recoverNodesConfig(roomId);
 					// 删除常用资产
@@ -524,22 +521,51 @@ public class TeamSceneServiceImpl implements TeamSceneService {
 	}
 
 	/**
+	 * 保存训练期间运行的场景，使用关闭时最新的训练状态和复盘记录。
+	 */
+	private void recordStoppedScene(String roomId, LocalScene localScene) {
+		TeamRoom room = teamRoomService.getById(roomId);
+		Date actualEndTime = room.isEnded() ? trainRecordService.getActualEndTime(roomId) : null;
+		if (actualEndTime != null && localScene.getCreateTime() != null
+				&& localScene.getCreateTime().after(actualEndTime)) {
+			return;
+		}
+		List<String> sceneIds = room.getSceneIds();
+		if (sceneIds.contains(localScene.getMpSceneId())) {
+			return;
+		}
+		sceneIds.add(localScene.getMpSceneId());
+		room.setSceneIds(sceneIds);
+		teamRoomService.update(new LambdaUpdateWrapper<TeamRoom>()
+				.eq(TeamRoom::getResourceId, roomId)
+				.set(TeamRoom::getReplaySceneId, localScene.getMpSceneId())
+				.set(TeamRoom::getSceneIdRecord, room.getSceneIdRecord())
+				.set(TeamRoom::getUpdateTime, new Date()));
+	}
+
+	/**
 	 * 清除当地
 	 *
 	 * @param room 房间
 	 */
 	@Override
 	public void clearLocal(TeamRoom room) {
+		if (room == null || StringUtils.isBlank(room.getLocalSceneId())) {
+			return;
+		}
+		String localSceneId = room.getLocalSceneId();
 		transactionTemplate.execute(new TransactionCallbackWithoutResult() {
 
 			@Override
 			protected void doInTransactionWithoutResult(TransactionStatus transactionStatus) {
-				String localSceneId = room.getLocalSceneId();
-				room.setLocalSceneId("");
-
-				// 清除业务数据、localscene表中数据
+				// 只清除这次读取的场景关联；迟到的清理不能清除其他场景或恢复旧训练状态。
+				teamRoomService.update(new LambdaUpdateWrapper<TeamRoom>()
+						.eq(TeamRoom::getResourceId, room.getResourceId())
+						.eq(TeamRoom::getLocalSceneId, localSceneId)
+						.set(TeamRoom::getLocalSceneId, "")
+						.set(TeamRoom::getUpdateTime, new Date()));
 				localSceneService.removeById(localSceneId);
-				teamRoomService.updateById(room);
+				room.setLocalSceneId("");
 			}
 		});
 	}
@@ -772,8 +798,7 @@ public class TeamSceneServiceImpl implements TeamSceneService {
 		// localScene不存在，localSceneId字段是脏数据
 		LocalScene localScene = localSceneService.getById(localSceneId);
 		if (null == localScene) {
-			room.setLocalSceneId("");
-			teamRoomService.updateById(room);
+			clearLocal(room);
 			return null;
 		}
 		// localScene 的 mpSceneId为空，localScene是脏数据

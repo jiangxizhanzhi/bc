@@ -17,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.TypeReference;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -41,6 +42,7 @@ import com.cyberpeace.cr.crbase.constant.CrBusinessErrorCode;
 import com.cyberpeace.cr.crbase.constant.CrCommonConstants;
 import com.cyberpeace.cr.crbase.controller.req.ListQuery;
 import com.cyberpeace.cr.crbase.dao.entity.BusinessTemplate;
+import com.cyberpeace.cr.crbase.dao.entity.TrainRecord;
 import com.cyberpeace.cr.crbase.service.*;
 import com.cyberpeace.cr.crbase.service.context.AddTemplateMission;
 import com.cyberpeace.cr.crbase.service.context.ColorMission;
@@ -347,43 +349,48 @@ public class TeamRoomServiceImpl extends ServiceImpl<TeamRoomMapper, TeamRoom> i
 	@Override
 	public void updateTeamRoom(TeamTrainRoomContext teamTrainRoomContext, TeamRoom teamRoom) {
 
+		// 房间编辑不得回写此前读取的训练状态、场景关联或复盘记录。
+		LambdaUpdateWrapper<TeamRoom> changes = new LambdaUpdateWrapper<TeamRoom>()
+				.eq(TeamRoom::getResourceId, teamRoom.getResourceId())
+				.set(TeamRoom::getUpdateTime, new Date());
 		if (!StringUtils.isBlank(teamTrainRoomContext.getName())
 				&& !teamRoom.getName().equals(teamTrainRoomContext.getName())) {
 			validateName(teamTrainRoomContext.getName());
+			changes.set(TeamRoom::getName, teamTrainRoomContext.getName());
 			teamRoom.setName(teamTrainRoomContext.getName());
 		}
 		if (teamTrainRoomContext.getCategory() != null) {
-			teamRoom.setSubType(teamTrainRoomContext.getCategory());
+			changes.set(TeamRoom::getSubType, teamTrainRoomContext.getCategory());
 		}
 		if (!StringUtils.isBlank(teamTrainRoomContext.getDescription())) {
-			teamRoom.setDescription(teamTrainRoomContext.getDescription());
+			changes.set(TeamRoom::getDescription, teamTrainRoomContext.getDescription());
 		}
 		if (teamTrainRoomContext.getPreSkill() != null
 				&& teamTrainRoomContext.getPreSkill().size() > 0) {
-			teamRoom.setPreSkills(JsonUtil.toJsonString(teamTrainRoomContext.getPreSkill()));
+			changes.set(TeamRoom::getPreSkills, JsonUtil.toJsonString(teamTrainRoomContext.getPreSkill()));
 		}
 		if (teamTrainRoomContext.getTrainSkill() != null
 				&& teamTrainRoomContext.getTrainSkill().size() > 0) {
-			teamRoom.setTrainSkills(JsonUtil.toJsonString(teamTrainRoomContext.getTrainSkill()));
+			changes.set(TeamRoom::getTrainSkills, JsonUtil.toJsonString(teamTrainRoomContext.getTrainSkill()));
 		}
 		if (teamTrainRoomContext.getStartTime() != null) {
-			teamRoom.setStartTime(teamTrainRoomContext.getStartTime());
+			changes.set(TeamRoom::getStartTime, teamTrainRoomContext.getStartTime());
 		}
 		if (teamTrainRoomContext.getEndTime() != null) {
-			teamRoom.setEndTime(teamTrainRoomContext.getEndTime());
+			changes.set(TeamRoom::getEndTime, teamTrainRoomContext.getEndTime());
 		}
 		if (teamTrainRoomContext.getEnableRecording() != null) {
-			teamRoom.setEnableRecording(teamTrainRoomContext.getEnableRecording());
+			changes.set(TeamRoom::getEnableRecording, teamTrainRoomContext.getEnableRecording());
 		}
 		if (teamTrainRoomContext.getLogo() != null) {
-			teamRoom.setLogo(teamTrainRoomContext.getLogo());
+			changes.set(TeamRoom::getLogo, teamTrainRoomContext.getLogo());
 		}
 
 		transactionTemplate.execute(new TransactionCallbackWithoutResult() {
 
 			@Override
 			protected void doInTransactionWithoutResult(TransactionStatus transactionStatus) {
-				updateById(teamRoom);
+				update(changes);
 				if (teamTrainRoomContext.getRoleConfig() != null
 						&& teamTrainRoomContext.getRoleConfig().size() > 0) {
 
@@ -461,45 +468,77 @@ public class TeamRoomServiceImpl extends ServiceImpl<TeamRoomMapper, TeamRoom> i
 	 * @return {@code Integer }
 	 */
 	@Override
-	public Integer changeTrainingStatus(String roomId) {
+	public Integer changeTrainingStatus(String roomId, Integer requestedStatus) {
 		TeamRoom teamRoom = getById(roomId);
+		Integer previousStatus = teamRoom.getTrainingStatus();
+		Integer opening = TeamRoom.TrainingStatusCode.OPENING.getCode();
+		Integer ended = TeamRoom.TrainingStatusCode.ENDED.getCode();
+		Integer targetStatus = requestedStatus == null
+				? (teamRoom.isUnopened() ? opening : ended) : requestedStatus;
 
-		if (teamRoom.isUnopened()) {
-			teamRoom.setTrainingStatus(TeamRoom.TrainingStatusCode.OPENING.getCode());
-		} else if (teamRoom.isOpening()) {
-			teamRoom.setTrainingStatus(TeamRoom.TrainingStatusCode.ENDED.getCode());
-		} else if (teamRoom.isEnded()) {
+		if (!opening.equals(targetStatus) && !ended.equals(targetStatus)) {
+			throw new BusinessException(ErrorCode.DIRECT_MSG_EXCEPTION, "无效的目标训练状态");
+		}
+		if (requestedStatus != null && Objects.equals(previousStatus, targetStatus)) {
+			// 同一个操作重复提交，不再切换状态或重复创建记录。
+			return targetStatus;
+		}
+		if (teamRoom.isEnded()) {
 			log.error("teamTrain is over! roomId=[{}]", roomId);
 			throw new BusinessException(CrBusinessErrorCode.TRAIN_IS_OVER);
 		}
-		// 获取团队训练业务模板id
-		TeamTemplate teamTemplate = teamTemplateMapper.selectById(teamRoom.getTeamTemplateId());
-		String businessTemplateId;
-		// 模板可能已被删除。
-		if (teamTemplate == null) {
-			businessTemplateId = teamRoom.getTeamTemplateId();
-		} else {
-			businessTemplateId = teamTemplate.getBusinessTemplateId();
+		if (teamRoom.isUnopened() && ended.equals(targetStatus)) {
+			throw new BusinessException(CrBusinessErrorCode.TRAIN_NOT_BEGIN);
 		}
-		transactionTemplate.execute(new TransactionCallbackWithoutResult() {
+		if (!(teamRoom.isUnopened() && opening.equals(targetStatus))
+				&& !(teamRoom.isOpening() && ended.equals(targetStatus))) {
+			throw new BusinessException(ErrorCode.DIRECT_MSG_EXCEPTION, "当前训练状态不允许该操作");
+		}
 
-			@Override
-			protected void doInTransactionWithoutResult(TransactionStatus transactionStatus) {
-				updateById(teamRoom);
-				if (teamRoom.isOpening()) {
+		// 模板可能已删除，保留原有业务模板 ID 回退规则。
+		TeamTemplate teamTemplate = opening.equals(targetStatus)
+				? teamTemplateMapper.selectById(teamRoom.getTeamTemplateId()) : null;
+		String businessTemplateId = teamTemplate == null
+				? teamRoom.getTeamTemplateId() : teamTemplate.getBusinessTemplateId();
+		Boolean changed = transactionTemplate.execute(transactionStatus -> {
+			// 只修改训练状态，并使用原状态作为更新条件，避免同时开始/结束造成重复记录。
+			boolean updated = update(new LambdaUpdateWrapper<TeamRoom>()
+					.eq(TeamRoom::getResourceId, roomId)
+					.eq(TeamRoom::getTrainingStatus, previousStatus)
+					.set(TeamRoom::getTrainingStatus, targetStatus)
+					.set(TeamRoom::getUpdateTime, new Date()));
+			if (!updated) {
+				return false;
+			}
+			if (opening.equals(targetStatus)) {
+				TrainRecord record = trainRecordService.getByRoomId(roomId);
+				if (record == null) {
 					trainRecordService.saveRecord(teamRoom.getName(), businessTemplateId, roomId,
 							teamRoom.getCreateUserId(),
 							BusinessType.TRAINING_TEAM.getCode());
-				} else if (teamRoom.isEnded()) {
-					trainRecordService.updateEndTimeByRoomId(roomId, new Date());
+				} else if (record.getEndTime() != null) {
+					throw new BusinessException(CrBusinessErrorCode.TRAIN_IS_OVER);
 				}
+				// 兼容历史状态被覆盖为未开始、但已有未结束训练记录的房间，保留实际开始时间。
+			} else {
+				trainRecordService.updateEndTimeByRoomId(roomId, new Date());
 			}
+			return true;
 		});
-		// 推送ws
-		if (teamRoom.isEnded()) {
-			crTaskService.pushStatusWs(roomId, TeamRoom.TrainingStatusCode.ENDED.getCode());
+		if (!Boolean.TRUE.equals(changed)) {
+			// 更新竞争失败后重新读取已提交的状态，不进行第二次切换。
+			if (Objects.equals(getTrainingStatus(roomId), targetStatus)) {
+				return targetStatus;
+			}
+			throw new BusinessException(ErrorCode.DIRECT_MSG_EXCEPTION, "训练状态已变化，请刷新后重试");
 		}
-		return teamRoom.getTrainingStatus();
+		// 事务提交后通知前端；通知失败不应把已成功的状态变更报告为失败。
+		try {
+			crTaskService.pushStatusWs(roomId, targetStatus);
+		} catch (RuntimeException e) {
+			log.warn("Failed to push training status, roomId=[{}], status=[{}]", roomId, targetStatus, e);
+		}
+		return targetStatus;
 	}
 
 	/**
@@ -510,9 +549,11 @@ public class TeamRoomServiceImpl extends ServiceImpl<TeamRoomMapper, TeamRoom> i
 	 */
 	@Override
 	public Integer getTrainingStatus(String roomId) {
-		TeamRoomData teamRoomdata = getTeamRoomDataByRoomId(roomId);
-
-		return teamRoomdata.getTrainingStatus();
+		TeamRoom room = teamRoomMapper.selectById(roomId);
+		if (room == null) {
+			throw new ResourceNotFoundException(roomId);
+		}
+		return room.getTrainingStatus();
 	}
 
 	/**

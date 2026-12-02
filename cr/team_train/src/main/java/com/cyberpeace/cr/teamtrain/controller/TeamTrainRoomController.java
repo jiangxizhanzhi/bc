@@ -50,6 +50,7 @@ import com.cyberpeace.cr.teamtrain.controller.req.ResourceIdReq;
 import com.cyberpeace.cr.teamtrain.controller.req.TeamRoomListReq;
 import com.cyberpeace.cr.teamtrain.controller.req.TeamTrainRoomModifyReq;
 import com.cyberpeace.cr.teamtrain.controller.req.TeamTrainRoomReq;
+import com.cyberpeace.cr.teamtrain.controller.req.TeamTrainingStatusReq;
 import com.cyberpeace.cr.teamtrain.controller.rsp.*;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoom;
 import com.cyberpeace.cr.teamtrain.dao.entity.TeamRoomData;
@@ -633,9 +634,9 @@ public class TeamTrainRoomController {
 	@ApiOperation("修改团队训练状态")
 	@PostMapping("/start_end_team")
 	@RequiresPermissions(MenuConstant.WEB_CR_TEAM_TRAIN)
-	public BaseRsp<Map<String,Integer>> changeTrainingStatus(@RequestBody @Validated ResourceIdReq resourceIdReq) {
+	public BaseRsp<Map<String,Integer>> changeTrainingStatus(@RequestBody @Validated TeamTrainingStatusReq resourceIdReq) {
 
-		int status = teamRoomService.changeTrainingStatus(resourceIdReq.getResourceId());
+		int status = teamRoomService.changeTrainingStatus(resourceIdReq.getResourceId(), resourceIdReq.getTrainingStatus());
 
 		Map<String,Integer> map = Maps.newHashMap();
 		map.put("training_status", status);

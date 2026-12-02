@@ -78,7 +78,14 @@ public interface TeamRoomService extends IService<TeamRoom> {
 	 * @param roomId 团队训练实例id
 	 * @return 团队训练实例状态
 	 */
-	Integer changeTrainingStatus(String roomId);
+	default Integer changeTrainingStatus(String roomId) {
+		return changeTrainingStatus(roomId, null);
+	}
+
+	/**
+	 * 按目标状态开始或结束训练；未指定目标状态时兼容旧版切换接口。
+	 */
+	Integer changeTrainingStatus(String roomId, Integer targetStatus);
 
 	/**
 	 * 获取团队训练状态
